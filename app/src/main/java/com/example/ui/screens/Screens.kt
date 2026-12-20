@@ -42,10 +42,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.navigation.NavController
+import com.example.data.local.AttendanceStatus
 import com.example.data.local.GeneratedSchedule
 import com.example.data.local.TimetableEntry
 import com.example.data.local.UploadedFile
 import com.example.data.remote.RemoteScheduleFetcher
+import com.example.domain.AttendanceCalculator
 import com.example.ui.TimetableViewModel
 import com.example.utils.DateUtils
 import com.example.utils.NotificationHelper
@@ -128,6 +130,7 @@ fun HomeScreen(viewModel: TimetableViewModel, navController: NavController) {
     val selectedWeekEntries by viewModel.selectedWeekEntries.collectAsState()
     val detectedTrimester by viewModel.detectedTrimester.collectAsState()
     val selectedDivision by viewModel.selectedDivision.collectAsState()
+    val weekAttendanceMap by viewModel.weekAttendanceMap.collectAsState()
     val availableDivisions by viewModel.availableDivisions.collectAsState()
     val successMsg by viewModel.success.collectAsState()
     val errorMsg by viewModel.error.collectAsState()
@@ -353,6 +356,7 @@ fun UploadExcelScreen(viewModel: TimetableViewModel) {
     val success by viewModel.success.collectAsState()
     val detectedTrimester by viewModel.detectedTrimester.collectAsState()
     val selectedDivision by viewModel.selectedDivision.collectAsState()
+    val weekAttendanceMap by viewModel.weekAttendanceMap.collectAsState()
 
     var showEditUrlDialog by remember { mutableStateOf(false) }
     var editedUrlText by remember(liveUrl) { mutableStateOf(liveUrl) }
@@ -520,6 +524,7 @@ fun TimetableScreen(viewModel: TimetableViewModel) {
     val isRegenerating by viewModel.isRegenerating.collectAsState()
     val detectedTrimester by viewModel.detectedTrimester.collectAsState()
     val selectedDivision by viewModel.selectedDivision.collectAsState()
+    val weekAttendanceMap by viewModel.weekAttendanceMap.collectAsState()
 
     val weekEnd = viewedWeekStart.plusDays(6)
     val weekRangeStr = DateUtils.formatWeekRange(viewedWeekStart, weekEnd)
@@ -600,13 +605,20 @@ fun TimetableScreen(viewModel: TimetableViewModel) {
                         val expectedDate = viewedWeekStart.plusDays(i.toLong())
                         val expectedDateStr = DateUtils.formatDateToStandard(expectedDate)
                         val dayEntry = entries.find { it.date == expectedDateStr }
+                        val dayIso = dayEntry?.date ?: expectedDateStr
+                        val attendanceForDay = (1..5).associateWith { slotIdx ->
+                            weekAttendanceMap[dayIso to slotIdx]
+                        }
                         item {
                             DayTimetableCard(
                                 dayName = currentDayName,
                                 dateStr = expectedDate.format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US)),
                                 entry = dayEntry,
                                 selectedDivision = selectedDivision,
-                                detectedTrimester = detectedTrimester
+                                detectedTrimester = detectedTrimester,
+                                isoDate = dayIso,
+                                attendanceForDay = attendanceForDay,
+                                onToggleAttendance = viewModel::toggleAttendance
                             )
                         }
                     }
@@ -625,7 +637,10 @@ fun DayTimetableCard(
     dateStr: String,
     entry: TimetableEntry?,
     selectedDivision: String = "A",
-    detectedTrimester: String = "Trim (Auto)"
+    detectedTrimester: String = "Trim (Auto)",
+    isoDate: String = "",
+    attendanceForDay: Map<Int, AttendanceStatus?> = emptyMap(),
+    onToggleAttendance: ((date: String, slotIndex: Int, subjectName: String, sessionNumber: Int?, status: AttendanceStatus) -> Unit)? = null
 ) {
     Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -658,7 +673,11 @@ fun DayTimetableCard(
                     dayName = dayName,
                     dateStr = dateStr,
                     selectedDivision = selectedDivision,
-                    detectedTrimester = detectedTrimester
+                    detectedTrimester = detectedTrimester,
+                    isoDate = entry?.date ?: isoDate,
+                    sessionNumber = entry?.sessionForSlot(idx),
+                    attendanceStatus = attendanceForDay[idx],
+                    onToggleAttendance = onToggleAttendance
                 )
             }
         }
@@ -667,6 +686,7 @@ fun DayTimetableCard(
 
 /**
  * A single slot row in the day card.
+ * Displays extracted session number badges and inline self-attendance toggles for scheduled classes.
  * Long-pressing any non-free slot shows a detail popup card (Feature 4).
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -679,46 +699,183 @@ fun SlotRow(
     dayName: String,
     dateStr: String,
     selectedDivision: String,
-    detectedTrimester: String
+    detectedTrimester: String,
+    isoDate: String = "",
+    sessionNumber: Int? = null,
+    attendanceStatus: AttendanceStatus? = null,
+    onToggleAttendance: ((date: String, slotIndex: Int, subjectName: String, sessionNumber: Int?, status: AttendanceStatus) -> Unit)? = null
 ) {
-    val isFree = subject.uppercase(Locale.US) == "FREE SLOT"
+    val isFree = subject.isBlank() || subject.trim().equals("Free Slot", ignoreCase = true)
+    val isNonClass = AttendanceCalculator.isNonClassSlot(subject)
+    val effectiveSession = if (isNonClass) null else sessionNumber
+    val effectiveStatus = if (isNonClass) null else attendanceStatus
     var showDetail by remember { mutableStateOf(false) }
 
+    val presentColor = Color(0xFF10B981)
+    val absentColor = MaterialTheme.colorScheme.error
     val outlineColor = MaterialTheme.colorScheme.outline
     val primaryColor = MaterialTheme.colorScheme.primary
-    val barColor = if (isFree) outlineColor.copy(alpha = 0.3f) else primaryColor
+    val barColor = when {
+        isFree -> outlineColor.copy(alpha = 0.3f)
+        isNonClass -> outlineColor.copy(alpha = 0.55f)
+        effectiveStatus == AttendanceStatus.PRESENT -> presentColor
+        effectiveStatus == AttendanceStatus.ABSENT -> absentColor
+        else -> primaryColor
+    }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isFree) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
-            .drawBehind {
-                drawLine(color = barColor, start = Offset(0f, 0f), end = Offset(0f, size.height), strokeWidth = 8f)
-            }
-            .combinedClickable(
-                onClick = { },
-                onLongClick = { if (!isFree) showDetail = true }
-            )
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(text = time, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val effectiveIsoDate = entry?.date ?: isoDate
+    val canMarkAttendance = !isNonClass && entry != null && onToggleAttendance != null && effectiveIsoDate.isNotBlank()
 
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    if (isFree) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .drawBehind {
+                    drawLine(color = barColor, start = Offset(0f, 0f), end = Offset(0f, size.height), strokeWidth = 8f)
+                }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                text = subject,
-                fontSize = 13.sp,
-                fontWeight = if (isFree) FontWeight.Normal else FontWeight.Bold,
-                fontStyle = if (isFree) FontStyle.Italic else FontStyle.Normal,
-                color = if (isFree) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f) else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 190.dp)
+                text = time,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            if (!isFree) {
+            Text(
+                text = "Free Slot",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Normal,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                    when (effectiveStatus) {
+                        AttendanceStatus.PRESENT -> presentColor.copy(alpha = 0.08f)
+                        AttendanceStatus.ABSENT -> absentColor.copy(alpha = 0.08f)
+                        null -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                    }
+                )
+                .drawBehind {
+                    drawLine(color = barColor, start = Offset(0f, 0f), end = Offset(0f, size.height), strokeWidth = 10f)
+                }
+                .combinedClickable(
+                    onClick = { },
+                    onLongClick = { showDetail = true }
+                )
+                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Row 1: Time + Session Badge + Present/Absent toggles
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = time,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                    if (effectiveSession != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.testTag("session_badge_${effectiveIsoDate}_${slotIndex}")
+                        ) {
+                            Text(
+                                text = "Session $effectiveSession",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (canMarkAttendance) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AttendanceToggleChip(
+                            label = "P",
+                            isPresent = true,
+                            selected = effectiveStatus == AttendanceStatus.PRESENT,
+                            activeColor = presentColor,
+                            activeContentColor = Color.White,
+                            testTag = "attendance_present_${effectiveIsoDate}_${slotIndex}",
+                            onClick = {
+                                onToggleAttendance?.invoke(
+                                    effectiveIsoDate,
+                                    slotIndex,
+                                    subject,
+                                    effectiveSession,
+                                    AttendanceStatus.PRESENT
+                                )
+                            }
+                        )
+                        AttendanceToggleChip(
+                            label = "A",
+                            isPresent = false,
+                            selected = effectiveStatus == AttendanceStatus.ABSENT,
+                            activeColor = absentColor,
+                            activeContentColor = MaterialTheme.colorScheme.onError,
+                            testTag = "attendance_absent_${effectiveIsoDate}_${slotIndex}",
+                            onClick = {
+                                onToggleAttendance?.invoke(
+                                    effectiveIsoDate,
+                                    slotIndex,
+                                    subject,
+                                    effectiveSession,
+                                    AttendanceStatus.ABSENT
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Row 2: Subject name (up to 2 lines) + info hint
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = subject,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isNonClass) {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
                 Icon(
                     imageVector = Icons.Default.Info,
                     contentDescription = "Long-press for details",
@@ -738,8 +895,70 @@ fun SlotRow(
             dayName = dayName,
             dateStr = dateStr,
             trimester = detectedTrimester,
+            sessionNumber = effectiveSession,
+            isNonClass = isNonClass,
+            attendanceStatus = effectiveStatus,
+            onToggleAttendance = if (canMarkAttendance) {
+                { status ->
+                    onToggleAttendance?.invoke(
+                        effectiveIsoDate,
+                        slotIndex,
+                        subject,
+                        effectiveSession,
+                        status
+                    )
+                }
+            } else {
+                null
+            },
             onDismiss = { showDetail = false }
         )
+    }
+}
+
+@Composable
+private fun AttendanceToggleChip(
+    label: String,
+    isPresent: Boolean,
+    selected: Boolean,
+    activeColor: Color,
+    activeContentColor: Color,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    val bgColor = if (selected) activeColor else MaterialTheme.colorScheme.surface
+    val contentColor = if (selected) activeContentColor else MaterialTheme.colorScheme.onSurfaceVariant
+    val borderStroke = if (selected) {
+        null
+    } else {
+        androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = bgColor,
+        contentColor = contentColor,
+        border = borderStroke,
+        modifier = Modifier.testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(
+                imageVector = if (isPresent) Icons.Default.Check else Icons.Default.Close,
+                contentDescription = if (isPresent) "Mark Attended" else "Mark Missed",
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -755,8 +974,15 @@ fun SlotDetailDialog(
     dayName: String,
     dateStr: String,
     trimester: String,
+    sessionNumber: Int? = null,
+    isNonClass: Boolean = false,
+    attendanceStatus: AttendanceStatus? = null,
+    onToggleAttendance: ((AttendanceStatus) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
+    val presentColor = Color(0xFF10B981)
+    val absentColor = MaterialTheme.colorScheme.error
+
     Dialog(onDismissRequest = onDismiss) {
         AnimatedVisibility(
             visible = true,
@@ -780,11 +1006,68 @@ fun SlotDetailDialog(
 
                     // Details
                     SlotDetailRow(label = "Subject", value = subject)
+                    if (sessionNumber != null) {
+                        SlotDetailRow(label = "Session", value = "Session $sessionNumber")
+                    }
                     SlotDetailRow(label = "Time", value = time)
                     SlotDetailRow(label = "Room / Venue", value = roomNo.ifBlank { "TBA" })
                     SlotDetailRow(label = "Division", value = "Division $division")
                     SlotDetailRow(label = "Day & Date", value = "$dayName, $dateStr")
                     SlotDetailRow(label = "Trimester", value = "MBA Batch 17 $trimester")
+
+                    if (!isNonClass && onToggleAttendance != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Attendance",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            val isAttended = attendanceStatus == AttendanceStatus.PRESENT
+                            val isMissed = attendanceStatus == AttendanceStatus.ABSENT
+                            Surface(
+                                onClick = { onToggleAttendance(AttendanceStatus.PRESENT) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isAttended) presentColor else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (isAttended) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Attended", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                }
+                            }
+                            Surface(
+                                onClick = { onToggleAttendance(AttendanceStatus.ABSENT) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isMissed) absentColor else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (isMissed) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Missed", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
 
                     Spacer(modifier = Modifier.height(4.dp))
                     Surface(
@@ -825,6 +1108,7 @@ fun SettingsScreen(viewModel: TimetableViewModel) {
     val lastSyncTime by viewModel.lastSyncTime.collectAsState()
     val detectedTrimester by viewModel.detectedTrimester.collectAsState()
     val selectedDivision by viewModel.selectedDivision.collectAsState()
+    val weekAttendanceMap by viewModel.weekAttendanceMap.collectAsState()
 
     var showEditUrlDialog by remember { mutableStateOf(false) }
     var editedUrlText by remember(liveUrl) { mutableStateOf(liveUrl) }

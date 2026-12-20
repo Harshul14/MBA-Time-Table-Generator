@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.example.data.local.TimetableEntry
+import com.example.domain.AttendanceCalculator
 import com.example.utils.DateUtils
 import org.apache.poi.openxml4j.opc.OPCPackage
 import org.apache.poi.openxml4j.opc.PackageAccess
@@ -28,11 +29,20 @@ import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Locale
 import javax.xml.parsers.SAXParserFactory
+import kotlin.math.roundToInt
 
 object ExcelParser {
 
     private const val TAG = "ExcelParser"
     private const val PREVIEW_ROW_LIMIT = 25
+
+    private fun logD(msg: String) {
+        try { Log.d(TAG, msg) } catch (_: RuntimeException) { }
+    }
+
+    private fun logE(msg: String, t: Throwable) {
+        try { Log.e(TAG, msg, t) } catch (_: RuntimeException) { }
+    }
 
     /**
      * ─────────────────────────────────────────────────────────────────────────
@@ -118,7 +128,7 @@ object ExcelParser {
                 parseLegacyWorkbookStream(buffered, fileId, selectedDivision)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error parsing workbook", e)
+            logE("Error parsing workbook", e)
             throw e
         } finally {
             try { buffered.close() } catch (_: Exception) { }
@@ -191,7 +201,7 @@ object ExcelParser {
                 workbook.close()
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error scanning divisions", e)
+            logE("Error scanning divisions", e)
         } finally {
             try { buffered.close() } catch (_: Exception) { }
         }
@@ -232,7 +242,7 @@ object ExcelParser {
         // Pass 1: Read only up to PREVIEW_ROW_LIMIT rows per sheet to identify target sheets & trimester
         val previews = collectXlsxPreviews(reader, sharedStrings, styles)
         val selectedIndices = selectTargetSheetIndices(previews)
-        Log.d(TAG, "Parsing OOXML workbook with ${previews.size} sheet(s), selected=${selectedIndices.size} for Division '$selectedDivision'…")
+        logD("Parsing OOXML workbook with ${previews.size} sheet(s), selected=${selectedIndices.size} for Division '$selectedDivision'…")
 
         var detectedTrimester = "Trim (Auto)"
         previews.firstOrNull { it.index in selectedIndices }?.let { first ->
@@ -268,7 +278,7 @@ object ExcelParser {
             detectedTrimester = detectedTrimester,
             availableDivisions = allDivisions.sorted()
         )
-        Log.d(TAG, "ParseResult: trimester='${result.detectedTrimester}', divisions=${result.availableDivisions}, entries=${result.entries.size}")
+        logD("ParseResult: trimester='${result.detectedTrimester}', divisions=${result.availableDivisions}, entries=${result.entries.size}")
         return result
     }
 
@@ -285,7 +295,7 @@ object ExcelParser {
         try {
             val evaluator = workbook.creationHelper.createFormulaEvaluator()
             val sheetCount = workbook.numberOfSheets
-            Log.d(TAG, "Parsing legacy workbook with $sheetCount sheet(s) for Division '$selectedDivision'…")
+            logD("Parsing legacy workbook with $sheetCount sheet(s) for Division '$selectedDivision'…")
 
             val previews = (0 until sheetCount).map { idx ->
                 val sheet = workbook.getSheetAt(idx)
@@ -320,7 +330,7 @@ object ExcelParser {
             detectedTrimester = detectedTrimester,
             availableDivisions = allDivisions.sorted()
         )
-        Log.d(TAG, "ParseResult: trimester='${result.detectedTrimester}', divisions=${result.availableDivisions}, entries=${result.entries.size}")
+        logD("ParseResult: trimester='${result.detectedTrimester}', divisions=${result.availableDivisions}, entries=${result.entries.size}")
         return result
     }
 
@@ -587,10 +597,10 @@ object ExcelParser {
     private fun selectTargetSheetIndices(previews: List<SheetPreview>): Set<Int> {
         val target = previews
             .filter { isBatch17AnyTrimSheet(it.sheetName, it.rows) }
-            .also { list -> list.forEach { Log.d(TAG, "Target sheet: '${it.sheetName}'") } }
+            .also { list -> list.forEach { logD("Target sheet: '${it.sheetName}'") } }
 
         val chosen = target.ifEmpty {
-            Log.d(TAG, "No Batch 17 sheet found. Falling back to header scan…")
+            logD("No Batch 17 sheet found. Falling back to header scan…")
             previews
                 .filter { hasScheduleHeaders(it.rows) }
                 .ifEmpty { previews }
@@ -694,9 +704,18 @@ object ExcelParser {
         private var lastSeenDay = ""
         private var lastSeenDate: String? = null
 
+        private val preHeaderRows = mutableListOf<Map<Int, CellData>>()
+        private val trackerColToSubject = LinkedHashMap<Int, String>()
+        private val normalizedSubjectToCol = HashMap<String, Int>()
+        private val prevSheetCountsByDiv = HashMap<String, MutableMap<Int, Int>>()
+        private val effectiveCountsByDiv = HashMap<String, MutableMap<Int, Int>>()
+
         fun onRow(row: Map<Int, CellData>) {
             if (!headerFound) {
-                if (!isHeaderRow(row)) return
+                if (!isHeaderRow(row)) {
+                    if (row.isNotEmpty()) preHeaderRows.add(row)
+                    return
+                }
                 headerFound = true
                 for ((colIdx, cell) in row) {
                     val cellText = cell.text.trim().uppercase(Locale.US)
@@ -728,6 +747,28 @@ object ExcelParser {
                             (cellText.contains("SLOT") && cellText.contains("5")) -> slot5Col = colIdx
                     }
                 }
+
+                val rightmostSlotCol = listOf(slot1Col, slot2Col, slot3Col, slot4Col, slot5Col)
+                    .filter { it >= 0 }
+                    .maxOrNull()
+                    ?: listOf(dayCol, dateCol, roomCol, divCol).maxOrNull()
+                    ?: -1
+
+                fun registerTrackerHeaders(candidateRow: Map<Int, CellData>) {
+                    for ((colIdx, cell) in candidateRow.entries.sortedBy { it.key }) {
+                        if (colIdx <= rightmostSlotCol) continue
+                        val cleaned = AttendanceCalculator.cleanSubjectName(cell.text)
+                        if (cleaned.isEmpty() || cleaned.toDoubleOrNull() != null) continue
+                        trackerColToSubject[colIdx] = cleaned
+                        normalizedSubjectToCol[AttendanceCalculator.normalizeSubjectKey(cleaned)] = colIdx
+                    }
+                }
+
+                for (preRow in preHeaderRows) {
+                    registerTrackerHeaders(preRow)
+                }
+                registerTrackerHeaders(row)
+                preHeaderRows.clear()
                 return
             }
 
@@ -780,6 +821,12 @@ object ExcelParser {
 
             if (effectiveDay.isEmpty() && finalSlot1 == "Free Slot" && finalSlot2 == "Free Slot" && finalSlot3 == "Free Slot") return
 
+            val slotSessions = resolveSessionNumbers(
+                divKey = normalized.ifEmpty { selectedDivision.trim().uppercase(Locale.US) },
+                slots = listOf(finalSlot1, finalSlot2, finalSlot3, finalSlot4, finalSlot5),
+                row = row
+            )
+
             entries.add(
                 TimetableEntry(
                     fileId = fileId,
@@ -791,17 +838,82 @@ object ExcelParser {
                     slot2 = finalSlot2,
                     slot3 = finalSlot3,
                     slot4 = finalSlot4,
-                    slot5 = finalSlot5
+                    slot5 = finalSlot5,
+                    slot1Session = slotSessions[0],
+                    slot2Session = slotSessions[1],
+                    slot3Session = slotSessions[2],
+                    slot4Session = slotSessions[3],
+                    slot5Session = slotSessions[4]
                 )
             )
         }
 
+        private fun resolveSessionNumbers(
+            divKey: String,
+            slots: List<String>,
+            row: Map<Int, CellData>
+        ): List<Int?> {
+            if (trackerColToSubject.isEmpty()) return List(5) { null }
+
+            val prevSheet = prevSheetCountsByDiv.getOrPut(divKey) { HashMap() }
+            val effectiveCounts = effectiveCountsByDiv.getOrPut(divKey) { HashMap() }
+            val result = arrayOfNulls<Int>(5)
+
+            fun readIntCell(cell: CellData?): Int? {
+                if (cell == null) return null
+                return cell.numericValue?.roundToInt()
+                    ?: cell.text.trim().toDoubleOrNull()?.roundToInt()
+            }
+
+            val slotsByTrackerCol = LinkedHashMap<Int, MutableList<Int>>()
+            for (i in slots.indices) {
+                val subject = slots[i]
+                if (AttendanceCalculator.isNonClassSlot(subject)) continue
+                val key = AttendanceCalculator.normalizeSubjectKey(subject)
+                val colIdx = normalizedSubjectToCol[key] ?: continue
+                slotsByTrackerCol.getOrPut(colIdx) { mutableListOf() }.add(i)
+            }
+
+            for ((colIdx, slotIndices) in slotsByTrackerCol) {
+                val k = slotIndices.size
+                val currentSheetVal = readIntCell(row[colIdx])
+                val prevSheetVal = prevSheet[colIdx] ?: 0
+                val prevEffective = effectiveCounts[colIdx] ?: 0
+
+                val endSession = if (currentSheetVal != null && currentSheetVal > prevSheetVal && currentSheetVal > 0) {
+                    if (currentSheetVal - prevSheetVal >= k) {
+                        currentSheetVal
+                    } else {
+                        maxOf(currentSheetVal, prevEffective + k)
+                    }
+                } else {
+                    maxOf(prevEffective, prevSheetVal) + k
+                }
+
+                val startSession = endSession - k + 1
+                for ((offset, slotIdx) in slotIndices.withIndex()) {
+                    result[slotIdx] = startSession + offset
+                }
+                effectiveCounts[colIdx] = maxOf(prevEffective, endSession)
+            }
+
+            for (colIdx in trackerColToSubject.keys) {
+                val sheetVal = readIntCell(row[colIdx]) ?: continue
+                prevSheet[colIdx] = sheetVal
+                if (sheetVal > (effectiveCounts[colIdx] ?: 0)) {
+                    effectiveCounts[colIdx] = sheetVal
+                }
+            }
+
+            return result.toList()
+        }
+
         fun finish(): Pair<List<TimetableEntry>, Set<String>> {
             if (!headerFound || dayCol == -1 || dateCol == -1 || divCol == -1) {
-                Log.d(TAG, "Sheet '$sheetName' skipped: Day/Date/Div columns not found.")
+                logD("Sheet '$sheetName' skipped: Day/Date/Div columns not found.")
                 return Pair(emptyList(), emptySet())
             }
-            Log.d(TAG, "Sheet '$sheetName': ${entries.size} entries for Division $selectedDivision")
+            logD("Sheet '$sheetName': ${entries.size} entries for Division $selectedDivision")
             return Pair(entries, seenDivisions)
         }
     }
@@ -922,11 +1034,53 @@ object ExcelParser {
         val last = row.lastCellNum.toInt().coerceAtLeast(0)
         for (c in 0 until last) {
             val cell = row.getCell(c) ?: continue
-            val text = getCellValueAsString(cell, evaluator)
-            val isNumeric = cell.cellType == CellType.NUMERIC
-            val num = if (isNumeric) cell.numericCellValue else null
-            val isDate = isNumeric && DateUtil.isCellDateFormatted(cell)
-            map[c] = CellData(text = text, numericValue = num, isNumeric = isNumeric, isDateFormatted = isDate)
+            val cellData = when (cell.cellType) {
+                CellType.NUMERIC -> {
+                    val num = cell.numericCellValue
+                    val isDate = DateUtil.isCellDateFormatted(cell)
+                    val text = if (isDate) {
+                        try {
+                            SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cell.dateCellValue)
+                        } catch (_: Exception) {
+                            formatNumber(num)
+                        }
+                    } else {
+                        formatNumber(num)
+                    }
+                    CellData(text = text, numericValue = num, isNumeric = true, isDateFormatted = isDate)
+                }
+                CellType.FORMULA -> {
+                    val evaluated = try {
+                        val eval = evaluator ?: cell.sheet.workbook.creationHelper.createFormulaEvaluator()
+                        eval.evaluate(cell)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    when {
+                        evaluated != null && evaluated.cellType == CellType.NUMERIC -> {
+                            val num = evaluated.numberValue
+                            val isDate = DateUtil.isCellDateFormatted(cell)
+                            val text = if (isDate) formatExcelDate(num) ?: formatNumber(num) else formatNumber(num)
+                            CellData(text = text, numericValue = num, isNumeric = true, isDateFormatted = isDate)
+                        }
+                        evaluated != null && evaluated.cellType == CellType.STRING -> {
+                            CellData(text = evaluated.stringValue)
+                        }
+                        cell.cachedFormulaResultType == CellType.NUMERIC -> {
+                            val num = cell.numericCellValue
+                            val isDate = DateUtil.isCellDateFormatted(cell)
+                            val text = if (isDate) formatExcelDate(num) ?: formatNumber(num) else formatNumber(num)
+                            CellData(text = text, numericValue = num, isNumeric = true, isDateFormatted = isDate)
+                        }
+                        cell.cachedFormulaResultType == CellType.STRING -> {
+                            CellData(text = cell.stringCellValue)
+                        }
+                        else -> CellData(text = getCellValueAsString(cell, evaluator))
+                    }
+                }
+                else -> CellData(text = getCellValueAsString(cell, evaluator))
+            }
+            map[c] = cellData
         }
         return map
     }
