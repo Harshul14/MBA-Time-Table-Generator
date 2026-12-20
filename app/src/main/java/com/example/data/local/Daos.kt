@@ -62,3 +62,21 @@ interface GeneratedScheduleDao {
     @Query("DELETE FROM generated_schedules WHERE id = :id")
     suspend fun deleteScheduleById(id: Int)
 }
+
+@Dao
+interface AttendanceDao {
+    @Query("SELECT * FROM attendance_records WHERE division = :division ORDER BY date DESC, slotIndex ASC")
+    fun getAttendanceForDivision(division: String): Flow<List<AttendanceRecord>>
+
+    @Query("SELECT * FROM attendance_records WHERE division = :division AND date BETWEEN :startDate AND :endDate ORDER BY date ASC, slotIndex ASC")
+    fun getAttendanceForWeek(division: String, startDate: String, endDate: String): Flow<List<AttendanceRecord>>
+
+    @Query("SELECT * FROM attendance_records WHERE date = :date AND slotIndex = :slotIndex AND division = :division LIMIT 1")
+    suspend fun getAttendanceRecord(date: String, slotIndex: Int, division: String): AttendanceRecord?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAttendance(record: AttendanceRecord)
+
+    @Query("DELETE FROM attendance_records WHERE date = :date AND slotIndex = :slotIndex AND division = :division")
+    suspend fun deleteAttendance(date: String, slotIndex: Int, division: String)
+}

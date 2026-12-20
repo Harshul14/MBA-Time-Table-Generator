@@ -10,14 +10,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModelProvider
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -80,6 +84,7 @@ class MainActivity : ComponentActivity() {
                                     BottomNavItem("home", "Home", Icons.Default.Home),
                                     BottomNavItem("upload", "Upload", Icons.Default.Add),
                                     BottomNavItem("timetable", "Timetable", Icons.Default.DateRange),
+                                    BottomNavItem("attendance", "Attendance", Icons.Default.CheckCircle),
                                     BottomNavItem("settings", "Preferences", Icons.Default.Settings)
                                 )
 
@@ -87,6 +92,7 @@ class MainActivity : ComponentActivity() {
                                     val selected = currentRoute == item.route
                                     NavigationBarItem(
                                         selected = selected,
+                                        modifier = Modifier.testTag("bottom_nav_${item.route}"),
                                         onClick = {
                                             if (currentRoute != item.route) {
                                                 navController.navigate(item.route) {
@@ -96,7 +102,14 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             }
                                         },
-                                        label = { Text(item.label) },
+                                        label = {
+                                            Text(
+                                                text = item.label,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                fontSize = 11.sp
+                                            )
+                                        },
                                         icon = { Icon(item.icon, contentDescription = item.label) }
                                     )
                                 }
@@ -120,6 +133,9 @@ class MainActivity : ComponentActivity() {
                         }
                         composable("timetable") {
                             TimetableScreen(viewModel)
+                        }
+                        composable("attendance") {
+                            AttendanceScreen(viewModel, navController)
                         }
                         composable("settings") {
                             SettingsScreen(viewModel)

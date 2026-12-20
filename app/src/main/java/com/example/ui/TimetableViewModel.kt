@@ -6,21 +6,27 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.AttendanceRecord
+import com.example.data.local.AttendanceStatus
 import com.example.data.local.GeneratedSchedule
 import com.example.data.local.TimetableEntry
 import com.example.data.local.UploadedFile
 import com.example.data.parser.ExcelParser
 import com.example.data.remote.RemoteScheduleFetcher
 import com.example.data.repository.TimetableRepository
+import com.example.domain.AttendanceCalculator
+import com.example.domain.AttendanceDashboardState
 import com.example.utils.DateUtils
 import com.example.utils.NotificationHelper
 import com.example.utils.PngRenderer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
+import java.util.Locale
 
 class TimetableViewModel(private val repository: TimetableRepository) : ViewModel() {
 
@@ -78,6 +84,94 @@ class TimetableViewModel(private val repository: TimetableRepository) : ViewMode
 
     private val _lastSyncTime = MutableStateFlow<String?>(null)
     val lastSyncTime: StateFlow<String?> = _lastSyncTime.asStateFlow()
+
+    // ─── Attendance state ─────────────────────────────────────────
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val weekAttendanceMap: StateFlow<Map<Pair<String, Int>, AttendanceStatus>> =
+        combine(_viewedWeekStartDate, _selectedDivision) { weekStart, div ->
+            val startStr = DateUtils.formatDateToStandard(weekStart)
+            val endStr = DateUtils.formatDateToStandard(weekStart.plusDays(6))
+            Triple(div.trim().uppercase(Locale.US), startStr, endStr)
+        }.flatMapLatest { (div, startStr, endStr) ->
+            repository.getAttendanceForWeek(div, startStr, endStr).map { records ->
+                buildMap {
+                    for (record in records) {
+                        val status = try {
+                            AttendanceStatus.valueOf(record.status)
+                        } catch (_: IllegalArgumentException) {
+                            continue
+                        }
+                        put(record.date to record.slotIndex, status)
+                    }
+                }
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val attendanceDashboardState: StateFlow<AttendanceDashboardState> =
+        combine(_activeFile, _selectedDivision) { active, div ->
+            active?.id to div.trim().uppercase(Locale.US)
+        }.flatMapLatest { (fileId, div) ->
+            val entriesFlow = if (fileId != null) {
+                repository.getEntriesForFile(fileId)
+            } else {
+                flowOf(emptyList())
+            }
+            combine(
+                repository.getAttendanceForDivision(div),
+                entriesFlow
+            ) { records, entries ->
+                AttendanceCalculator.computeDashboardState(
+                    division = div,
+                    records = records,
+                    scheduledEntries = entries
+                )
+            }
+        }.stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            AttendanceDashboardState(division = ExcelParser.DEFAULT_DIVISION)
+        )
+
+    fun toggleAttendance(
+        date: String,
+        slotIndex: Int,
+        subjectName: String,
+        sessionNumber: Int?,
+        status: AttendanceStatus
+    ) {
+        if (AttendanceCalculator.isNonClassSlot(subjectName)) return
+        val division = _selectedDivision.value.trim().uppercase(Locale.US)
+        val cleanedSubject = AttendanceCalculator.cleanSubjectName(subjectName)
+        val trimester = _detectedTrimester.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = repository.getAttendanceRecord(date, slotIndex, division)
+            val existingStatus = existing?.let {
+                try {
+                    AttendanceStatus.valueOf(it.status)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+            val nextStatus = AttendanceCalculator.resolveNextStatus(existingStatus, status)
+            if (nextStatus == null) {
+                repository.deleteAttendance(date, slotIndex, division)
+            } else {
+                repository.upsertAttendance(
+                    AttendanceRecord(
+                        date = date,
+                        slotIndex = slotIndex,
+                        division = division,
+                        subjectName = cleanedSubject,
+                        sessionNumber = sessionNumber,
+                        status = nextStatus.name,
+                        trimester = trimester,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+    }
 
     init {
         loadActiveFileAndSchedule()

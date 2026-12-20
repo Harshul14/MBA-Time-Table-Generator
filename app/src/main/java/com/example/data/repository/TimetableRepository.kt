@@ -28,6 +28,7 @@ class TimetableRepository(private val db: AppDatabase) {
     private val uploadedFileDao = db.uploadedFileDao()
     private val timetableEntryDao = db.timetableEntryDao()
     private val generatedScheduleDao = db.generatedScheduleDao()
+    private val attendanceDao = db.attendanceDao()
 
     val allUploadedFiles: Flow<List<UploadedFile>> = uploadedFileDao.getAllUploadedFiles()
     val allGeneratedSchedules: Flow<List<GeneratedSchedule>> = generatedScheduleDao.getAllGeneratedSchedules()
@@ -58,6 +59,52 @@ class TimetableRepository(private val db: AppDatabase) {
 
     suspend fun deleteSchedule(scheduleId: Int) = withContext(Dispatchers.IO) {
         generatedScheduleDao.deleteScheduleById(scheduleId)
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // Attendance tracking (survives SharePoint sync & re-imports)
+    // ─────────────────────────────────────────────────────────────
+
+    fun getAttendanceForDivision(division: String): Flow<List<AttendanceRecord>> =
+        attendanceDao.getAttendanceForDivision(division.trim().uppercase(Locale.US))
+
+    fun getAttendanceForWeek(
+        division: String,
+        startDate: String,
+        endDate: String
+    ): Flow<List<AttendanceRecord>> =
+        attendanceDao.getAttendanceForWeek(
+            division = division.trim().uppercase(Locale.US),
+            startDate = startDate,
+            endDate = endDate
+        )
+
+    suspend fun getAttendanceRecord(
+        date: String,
+        slotIndex: Int,
+        division: String
+    ): AttendanceRecord? = attendanceDao.getAttendanceRecord(
+        date = date,
+        slotIndex = slotIndex,
+        division = division.trim().uppercase(Locale.US)
+    )
+
+    suspend fun upsertAttendance(record: AttendanceRecord) = withContext(Dispatchers.IO) {
+        attendanceDao.upsertAttendance(
+            record.copy(division = record.division.trim().uppercase(Locale.US))
+        )
+    }
+
+    suspend fun deleteAttendance(
+        date: String,
+        slotIndex: Int,
+        division: String
+    ) = withContext(Dispatchers.IO) {
+        attendanceDao.deleteAttendance(
+            date = date,
+            slotIndex = slotIndex,
+            division = division.trim().uppercase(Locale.US)
+        )
     }
 
     // ─────────────────────────────────────────────────────────────
